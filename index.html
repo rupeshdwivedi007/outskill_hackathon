@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flat Split</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f5f7f4;color:#1d2420;font-size:16px}
+main{max-width:480px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin:8px 0 4px}
+h2{font-size:17px;margin:0 0 10px}
+section{background:#fff;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+input,select,textarea{width:100%;font-family:inherit;padding:12px;font-size:16px;border:1px solid #cfd6d0;border-radius:8px;margin-bottom:10px;background:#fff}
+.checks input{width:auto;margin:0}
+button{padding:12px 14px;font-size:16px;border:0;border-radius:8px;background:#2f7a52;color:#fff;cursor:pointer;width:100%;margin-bottom:8px}
+button.secondary{background:#e7ece8;color:#1d2420}
+button.small{width:auto;padding:6px 10px;font-size:14px;margin:0}
+.row{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid #eef1ee;align-items:center}
+.checks{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:10px}
+.checks label{display:flex;align-items:center;gap:6px}
+.muted{color:#66716a;font-size:14px}
+.owe{color:#a33a2c;font-weight:600}
+.get{color:#2f7a52;font-weight:600}
+</style>
+</head>
+<body>
+<main>
+  <h1>Flat Split ₹</h1>
+  <p class="muted">Split shared bills between flatmates.</p>
+
+  <section>
+    <h2>1. Flatmates</h2>
+    <input id="names" placeholder="Names, separated by commas">
+    <button onclick="saveNames()">Save names</button>
+  </section>
+
+  <section>
+    <h2>2. Add a receipt</h2>
+    <input id="title" placeholder="Shop or receipt name (e.g. City Corner Store)">
+    <label class="muted">Paid by</label>
+    <select id="payer"></select>
+
+    <h2 style="margin-top:14px">Paste receipt text (optional)</h2>
+    <p class="muted">One item per line with its price, e.g. "Milk 2L 120". Pasted items start with everyone ticked. Untick anyone who didn't have an item before you save.</p>
+    <textarea id="pasteText" rows="6" placeholder="Milk 2L 120&#10;Bread 55&#10;Total 175"></textarea>
+    <button class="secondary" onclick="importText()">Add items from text</button>
+
+    <h2 style="margin-top:14px">Add an item</h2>
+    <input id="itemName" placeholder="Item name">
+    <input id="itemPrice" type="number" min="1" step="1" placeholder="Price in ₹">
+    <p class="muted">Who had this item?</p>
+    <div id="sharers" class="checks"></div>
+    <button class="secondary" onclick="addItem()">Add item</button>
+
+    <div id="draft"></div>
+
+    <label class="muted">Delivery or tip (split equally, ₹)</label>
+    <input id="extras" type="number" min="0" step="1" value="0">
+    <button onclick="saveReceipt()">Save receipt</button>
+    <button class="secondary" onclick="loadSample()">Load sample receipt (for testing)</button>
+  </section>
+
+  <section>
+    <h2>3. Who owes whom</h2>
+    <div id="people"></div>
+    <h2 style="margin-top:14px">Payments to settle</h2>
+    <div id="transfers"></div>
+  </section>
+
+  <section>
+    <h2>4. Saved receipts</h2>
+    <div id="receipts"></div>
+  </section>
+
+  <button class="secondary" onclick="resetAll()">Reset everything</button>
+</main>
+
+<script>
+const S = { names: [], receipts: [], settlements: [], draft: [] };
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const rs = n => '₹' + Number(n).toLocaleString('en-IN');
+
+function save() {
+  try { localStorage.setItem('flatsplit', JSON.stringify(S)); } catch (e) {}
+}
+
+function saveNames() {
+  const names = [...new Set($('names').value.split(',').map(s => s.trim()).filter(Boolean))];
+  if (names.length < 2) { alert('Enter at least 2 flatmate names, separated by commas.'); return; }
+  if (S.receipts.length) { alert('Names are locked once a receipt is saved. Use "Reset everything" to start again.'); return; }
+  S.names = names;
+  S.draft = [];
+  renderDraftControls();
+  renderAll();
+}
+
+function renderDraftControls() {
+  $('payer').innerHTML = S.names.map(n => `<option>${esc(n)}</option>`).join('');
+  $('sharers').innerHTML = S.names.map(n => `<label><input type="checkbox" value="${esc(n)}" checked> ${esc(n)}</label>`).join('');
+}
+
+function addItem() {
+  const name = $('itemName').value.trim();
+  const price = Math.round(Number($('itemPrice').value));
+  const sharers = [...document.querySelectorAll('#sharers input:checked')].map(i => i.value);
+  if (!name || !(price > 0)) { alert('Enter an item name and a price above 0.'); return; }
+  if (!sharers.length) { alert('Tick at least one person who had this item.'); return; }
+  S.draft.push({ name, price, sharers });
+  $('itemName').value = '';
+  $('itemPrice').value = '';
+  renderAll();
+}
+
+function removeDraftItem(i) {
+  S.draft.splice(i, 1);
+  renderAll();
+}
+
+// Split each item among the people who had it, add extras equally,
+// then round to whole rupees. Leftover rupees go to the first people on the list.
+function roundShares(f, total) {
+  const out = {};
+  let sum = 0;
+  S.names.forEach(n => { out[n] = Math.floor(f[n] + 1e-9); sum += out[n]; });
+  let left = total - sum;
+  for (let i = 0; left > 0; i++, left--) out[S.names[i % S.names.length]]++;
+  return out;
+}
+
+function saveReceipt() {
+  const title = $('title').value.trim() || 'Receipt';
+  const payer = $('payer').value;
+  const extras = Math.round(Number($('extras').value) || 0);
+  if (!S.draft.length) { alert('Add at least one item first.'); return; }
+  if (S.draft.some(it => !it.sharers.length)) { alert('Every item needs at least one person ticked.'); return; }
+  const shares = {};
+  S.names.forEach(n => shares[n] = 0);
+  let itemsTotal = 0;
+  S.draft.forEach(it => {
+    itemsTotal += it.price;
+    it.sharers.forEach(n => shares[n] += it.price / it.sharers.length);
+  });
+  S.names.forEach(n => shares[n] += extras / S.names.length);
+  const total = itemsTotal + extras;
+  S.receipts.push({ title, payer, total, items: S.draft, extras, shares: roundShares(shares, total) });
+  S.draft = [];
+  $('title').value = '';
+  $('extras').value = '0';
+  renderAll();
+}
+
+function loadSample() {
+  if (!['Asha', 'Ravi', 'Meera'].every(n => S.names.includes(n))) {
+    alert('For the sample, set the flatmate names to: Asha, Ravi, Meera');
+    return;
+  }
+  S.draft = [
+    { name: 'Pizza (large)', price: 600, sharers: ['Asha', 'Ravi', 'Meera'] },
+    { name: 'Paneer 500g', price: 320, sharers: ['Asha', 'Ravi'] },
+    { name: 'Chips and dips', price: 180, sharers: ['Asha', 'Ravi', 'Meera'] },
+    { name: 'Cold drinks x6', price: 240, sharers: ['Ravi'] },
+    { name: 'Biscuits', price: 90, sharers: ['Meera'] },
+    { name: 'Rice 5kg', price: 480, sharers: ['Asha', 'Ravi', 'Meera'] },
+    { name: 'Cleaning spray', price: 210, sharers: ['Asha', 'Meera'] }
+  ];
+  $('title').value = 'City Corner Store';
+  $('payer').value = 'Asha';
+  $('extras').value = '0';
+  renderAll();
+}
+
+// Reads lines like "Milk 2L 120" or "Pizza ₹600" and adds each as an item shared by everyone.
+// Total, tax and similar lines are skipped.
+function importText() {
+  if (!S.names.length) { alert('Save the flatmate names first.'); return; }
+  const skipped = [];
+  let added = 0;
+  $('pasteText').value.split('\n').forEach(line => {
+    const t = line.trim();
+    if (!t) return;
+    const m = t.match(/^(.*?)[\s:.\-]*(?:₹|Rs\.?)?\s*(\d[\d,]*)(?:\.\d+)?\s*$/i);
+    const price = m ? Number(m[2].replace(/,/g, '')) : 0;
+    if (!m || !(price > 0) || /total|tax|vat|gst|change|cash|card|balance/i.test(t)) {
+      skipped.push(t);
+      return;
+    }
+    const name = m[1].trim() || 'Item';
+    S.draft.push({ name, price, sharers: [...S.names] });
+    added++;
+  });
+  $('pasteText').value = '';
+  renderAll();
+  let msg = `Added ${added} item${added === 1 ? '' : 's'}.`;
+  if (skipped.length) msg += '\n\nNot added (check these by hand):\n' + skipped.join('\n');
+  alert(msg);
+}
+
+function netBalances() {
+  const net = {};
+  S.names.forEach(n => net[n] = 0);
+  S.receipts.forEach(r => {
+    net[r.payer] += r.total;
+    S.names.forEach(n => net[n] -= r.shares[n]);
+  });
+  S.settlements.forEach(s => { net[s.from] += s.amount; net[s.to] -= s.amount; });
+  return net;
+}
+
+function transfers() {
+  const net = netBalances();
+  const debtors = S.names.filter(n => net[n] < 0).map(n => ({ n, a: -net[n] }));
+  const creditors = S.names.filter(n => net[n] > 0).map(n => ({ n, a: net[n] }));
+  const out = [];
+  let i = 0, j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const amt = Math.min(debtors[i].a, creditors[j].a);
+    out.push({ from: debtors[i].n, to: creditors[j].n, amount: amt });
+    debtors[i].a -= amt;
+    creditors[j].a -= amt;
+    if (debtors[i].a === 0) i++;
+    if (creditors[j].a === 0) j++;
+  }
+  return out;
+}
+
+function markPaid(i) {
+  S.settlements.push(transfers()[i]);
+  renderAll();
+}
+
+// No confirm() pop-up: some browsers and published pages block it, which made reset do nothing.
+function resetAll() {
+  S.names = [];
+  S.receipts = [];
+  S.settlements = [];
+  S.draft = [];
+  try { localStorage.removeItem('flatsplit'); } catch (e) {}
+  $('names').value = 'Asha, Ravi, Meera';
+  $('title').value = '';
+  $('extras').value = '0';
+  $('pasteText').value = '';
+  saveNames();
+}
+
+function toggleSharer(i, j) {
+  const n = S.names[j];
+  const it = S.draft[i];
+  if (it.sharers.includes(n)) {
+    if (it.sharers.length === 1) { alert('At least one person must have this item. Use Remove to delete it.'); }
+    else it.sharers = it.sharers.filter(x => x !== n);
+  } else {
+    it.sharers.push(n);
+  }
+  renderAll();
+}
+
+function renderDraft() {
+  if (!S.draft.length) { $('draft').innerHTML = '<p class="muted">No items yet.</p>'; return; }
+  const itemsTotal = S.draft.reduce((a, it) => a + it.price, 0);
+  $('draft').innerHTML =
+    S.draft.map((it, i) =>
+      `<div class="row" style="flex-direction:column;align-items:stretch">` +
+        `<div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(it.name)}</b><span>${rs(it.price)} <button class="small secondary" onclick="removeDraftItem(${i})">Remove</button></span></div>` +
+        `<div class="checks" style="margin:6px 0 0">` +
+          S.names.map((n, j) => `<label><input type="checkbox" onchange="toggleSharer(${i},${j})" ${it.sharers.includes(n) ? 'checked' : ''}> ${esc(n)}</label>`).join('') +
+        `</div>` +
+      `</div>`
+    ).join('') +
+    `<p class="muted">Items total: ${rs(itemsTotal)} (delivery or tip is added when you save)</p>`;
+}
+
+function renderBalances() {
+  const net = netBalances();
+  $('people').innerHTML = S.names.map(n => {
+    const v = net[n];
+    const text = v === 0 ? 'Settled' : v > 0 ? 'Gets back ' + rs(v) : 'Owes ' + rs(-v);
+    const cls = v < 0 ? 'owe' : v > 0 ? 'get' : '';
+    return `<div class="row"><span>${esc(n)}</span><span class="${cls}">${text}</span></div>`;
+  }).join('');
+  const t = transfers();
+  $('transfers').innerHTML = t.length
+    ? t.map((x, i) => `<div class="row"><span><b>${esc(x.from)}</b> owes <b>${esc(x.to)}</b> ${rs(x.amount)}</span><button class="small" onclick="markPaid(${i})">Mark paid</button></div>`).join('')
+    : '<p class="muted">Everyone is settled up.</p>';
+}
+
+function renderReceipts() {
+  if (!S.receipts.length) { $('receipts').innerHTML = '<p class="muted">No receipts saved yet.</p>'; return; }
+  $('receipts').innerHTML = S.receipts.map(r =>
+    `<div class="row"><span><b>${esc(r.title)}</b><br><span class="muted">Paid by ${esc(r.payer)} · ${r.items.length} items${r.extras ? ' + ' + rs(r.extras) + ' delivery or tip' : ''}</span></span><span>${rs(r.total)}</span></div>`
+  ).join('');
+}
+
+function renderAll() {
+  renderDraft();
+  renderBalances();
+  renderReceipts();
+  save();
+}
+
+// Start-up: restore saved data if there is any, otherwise use the sample names.
+try {
+  const saved = JSON.parse(localStorage.getItem('flatsplit'));
+  if (saved) Object.assign(S, saved);
+} catch (e) {}
+
+if (S.names.length) {
+  $('names').value = S.names.join(', ');
+  renderDraftControls();
+  renderAll();
+} else {
+  $('names').value = 'Asha, Ravi, Meera';
+  saveNames();
+}
+</script>
+</body>
+</html>
